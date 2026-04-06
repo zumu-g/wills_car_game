@@ -1,0 +1,1277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Cars: The Game</title>
+    <style>
+        * { margin:0; padding:0; box-sizing:border-box; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+        body { background:#1a1a2e; overflow:hidden; touch-action:none; font-family:'Arial Black',Arial,sans-serif; }
+        canvas { display:block; }
+    </style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+const C = document.getElementById('game');
+const X = C.getContext('2d');
+function resize(){ C.width=window.innerWidth; C.height=window.innerHeight; }
+resize(); window.addEventListener('resize', resize);
+
+// ====== GLOBALS ======
+let W, H, fs; // width, height, font scale
+function updateSizes(){ W=C.width; H=C.height; fs=Math.max(14, Math.min(W,H)*0.035); }
+
+// ====== TILT STEERING ======
+let tiltAngle = 0;
+let tiltEnabled = false;
+window.addEventListener('deviceorientation', (e) => {
+    tiltEnabled = true;
+    tiltAngle = (e.gamma || 0) / 40; // gamma = left/right tilt, normalize to ~-1..1
+});
+
+// ====== TOUCH STATE ======
+let touches = {};
+let tapX = 0, tapY = 0, tapped = false;
+C.addEventListener('touchstart', e => {
+    e.preventDefault();
+    for(const t of e.changedTouches){ touches[t.identifier]={x:t.clientX,y:t.clientY}; }
+    tapped=true; tapX=e.changedTouches[0].clientX; tapY=e.changedTouches[0].clientY;
+});
+C.addEventListener('touchmove', e => {
+    e.preventDefault();
+    for(const t of e.changedTouches){ if(touches[t.identifier]) touches[t.identifier]={x:t.clientX,y:t.clientY}; }
+});
+C.addEventListener('touchend', e => {
+    e.preventDefault();
+    for(const t of e.changedTouches){ delete touches[t.identifier]; }
+});
+C.addEventListener('mousedown', e => { tapped=true; tapX=e.clientX; tapY=e.clientY; touches['mouse']={x:e.clientX,y:e.clientY}; });
+C.addEventListener('mouseup', e => { delete touches['mouse']; });
+C.addEventListener('mousemove', e => { if(touches['mouse']) touches['mouse']={x:e.clientX,y:e.clientY}; });
+
+const keys = {};
+window.addEventListener('keydown', e => keys[e.key]=true);
+window.addEventListener('keyup', e => keys[e.key]=false);
+
+// ====== DRAWING HELPERS ======
+function drawCar(x, y, angle, w, color, accent, num, eyeDir){
+    X.save();
+    X.translate(x, y);
+    X.rotate(angle);
+    const h = w*1.7;
+    // Shadow
+    X.fillStyle='rgba(0,0,0,0.3)';
+    X.beginPath(); X.ellipse(w*0.08,w*0.08,w*0.6,h*0.5,0,0,Math.PI*2); X.fill();
+    // Body
+    X.fillStyle=color;
+    X.beginPath(); X.roundRect(-w/2,-h/2,w,h,w*0.25); X.fill();
+    // Windshield
+    X.fillStyle='rgba(168,218,220,0.5)';
+    X.beginPath(); X.roundRect(-w*0.35,-h*0.15,w*0.7,h*0.2,w*0.1); X.fill();
+    // Eyes
+    const ed = eyeDir||0;
+    X.fillStyle='white';
+    X.beginPath(); X.ellipse(-w*0.15,-h*0.08,w*0.13,w*0.1,0,0,Math.PI*2); X.fill();
+    X.beginPath(); X.ellipse(w*0.15,-h*0.08,w*0.13,w*0.1,0,0,Math.PI*2); X.fill();
+    X.fillStyle='#1a1a2e';
+    X.beginPath(); X.arc(-w*0.13+ed*w*0.04,-h*0.07,w*0.06,0,Math.PI*2); X.fill();
+    X.beginPath(); X.arc(w*0.17+ed*w*0.04,-h*0.07,w*0.06,0,Math.PI*2); X.fill();
+    // Number
+    if(num){ X.fillStyle='white'; X.font=`bold ${w*0.4}px Arial`; X.textAlign='center'; X.textBaseline='middle'; X.fillText(num,0,h*0.2); }
+    // Accent stripe
+    X.fillStyle=accent; X.fillRect(-w/2,h*0.32,w,h*0.06);
+    // Lights
+    X.fillStyle='#ff6b6b'; X.fillRect(-w*0.4,h*0.42,w*0.2,h*0.06); X.fillRect(w*0.2,h*0.42,w*0.2,h*0.06);
+    X.fillStyle='#ffd166'; X.globalAlpha=0.6;
+    X.beginPath(); X.ellipse(-w*0.3,-h*0.48,w*0.12,w*0.08,0,0,Math.PI*2); X.fill();
+    X.beginPath(); X.ellipse(w*0.3,-h*0.48,w*0.12,w*0.08,0,0,Math.PI*2); X.fill();
+    X.globalAlpha=1;
+    X.restore();
+}
+
+function drawText(text, x, y, size, color, align){
+    X.fillStyle=color||'white';
+    X.font=`bold ${size}px Arial`;
+    X.textAlign=align||'center';
+    X.textBaseline='middle';
+    X.fillText(text, x, y);
+}
+
+function drawBtn(x, y, w, h, color, text, textColor){
+    X.fillStyle=color;
+    X.beginPath(); X.roundRect(x-w/2, y-h/2, w, h, 12); X.fill();
+    drawText(text, x, y, h*0.4, textColor||'white');
+    return { hit: (tx,ty) => tx>=x-w/2 && tx<=x+w/2 && ty>=y-h/2 && ty<=y+h/2 };
+}
+
+function wrapText(text, x, y, maxW, lineH, size, color, maxChars){
+    X.fillStyle=color||'#ddd'; X.font=`${size}px Arial`; X.textAlign='center'; X.textBaseline='middle';
+    const words=text.split(' '); let line=''; let ly=y; let total=0;
+    for(const word of words){
+        const test=line+word+' ';
+        if(X.measureText(test).width>maxW && line){
+            const show = maxChars!==undefined ? line.substring(0, Math.max(0,maxChars-total+line.length)) : line;
+            if(show) X.fillText(show, x, ly);
+            total+=line.length; line=word+' '; ly+=lineH;
+        } else { line=test; }
+    }
+    const show = maxChars!==undefined ? line.substring(0, Math.max(0,maxChars-total)) : line;
+    if(show) X.fillText(show, x, ly);
+    return ly+lineH;
+}
+
+// ====== CHARACTERS ======
+const CHARS = {
+    mcqueen: { name:'Lightning McQueen', color:'#e63946', accent:'#f4a261', num:'95', speed:5.5, handling:4 },
+    mater: { name:'Mater', color:'#b5651d', accent:'#8B7355', num:'', speed:3.5, handling:3 },
+    doc: { name:'Doc Hudson', color:'#1d3557', accent:'#a8dadc', num:'51', speed:5, handling:5 },
+    sally: { name:'Sally', color:'#457b9d', accent:'#a8dadc', num:'', speed:4.5, handling:5 },
+    chick: { name:'Chick Hicks', color:'#2d6a4f', accent:'#95d5b2', num:'86', speed:5.2, handling:3.5 },
+    king: { name:'The King', color:'#4361ee', accent:'#4cc9f0', num:'43', speed:5, handling:4.5 },
+    sheriff: { name:'Sheriff', color:'#2a2a2a', accent:'#555', num:'', speed:3, handling:3 },
+    mack: { name:'Mack', color:'#8b0000', accent:'#ff4444', num:'', speed:4, handling:2 },
+};
+
+// ====== SCENES - THE WHOLE MOVIE ======
+const SCENES = [
+    // ===== ACT 1: The Race & Getting Lost =====
+    {
+        type:'cutscene',
+        bg:'#1a1a2e',
+        title:'CARS',
+        subtitle:'The Game',
+        text:'"I am speed..." Lightning McQueen is a hotshot rookie race car, and tonight is the biggest race of his life - the Piston Cup tiebreaker!',
+        speaker:'mcqueen',
+        duration: 0,
+    },
+    {
+        type:'race',
+        title:'The Piston Cup Tiebreaker',
+        text:'Race against Chick Hicks and The King! Finish in the top to advance!',
+        track:'speedway',
+        laps:3,
+        opponents:['chick','king'],
+        bg:'#4a7c59',
+        trackColor:'#444',
+        mustWin: false,
+    },
+    {
+        type:'cutscene',
+        bg:'#0a0a1e',
+        title:'Three-Way Tie!',
+        text:'It\'s a three-way tie! The tiebreaker race will be held in one week in California. Lightning tells Mack to drive all night to get there first. "We\'re not stopping!"',
+        speaker:'mcqueen',
+    },
+    {
+        type:'driving',
+        title:'The Interstate - Night Drive',
+        text:'Stay on the road! Follow the highway through the night. Don\'t fall asleep!',
+        bg:'#0a0a1e',
+        roadColor:'#333',
+        length: 800,
+        obstacles: true,
+        theme:'night',
+    },
+    {
+        type:'cutscene',
+        bg:'#0a0a2e',
+        title:'LOST!',
+        text:'Lightning falls out of the back of Mack\'s trailer! Panicking, he races through the dark... and ends up on old Route 66, tearing into the forgotten town of Radiator Springs!',
+        speaker:'mcqueen',
+    },
+    {
+        type:'cutscene',
+        bg:'#2a1a0e',
+        title:'Radiator Springs',
+        text:'Lightning destroys the town\'s main road while being chased by Sheriff! He gets tangled in a statue and wrecks everything. The townsfolk are NOT happy.',
+        speaker:'sheriff',
+    },
+    // ===== ACT 2: Stuck in Radiator Springs =====
+    {
+        type:'cutscene',
+        bg:'#2a1a0e',
+        title:'Community Service',
+        text:'"Boy, you\'re gonna fix that road!" Doc Hudson, the town judge, sentences Lightning to repave the road he destroyed. No leaving until it\'s done!',
+        speaker:'doc',
+    },
+    {
+        type:'paving',
+        title:'Fix the Road!',
+        text:'Drag Bessie (the road paver) back and forth to repave the road! Fill in all the sections!',
+        length: 10,
+    },
+    {
+        type:'cutscene',
+        bg:'#c4a265',
+        title:'A Terrible Job',
+        text:'Lightning rushes the job and the road comes out terrible and bumpy. "The deal was you fix the road, not make it worse!" says Doc. Lightning has to start over...',
+        speaker:'doc',
+    },
+    {
+        type:'cutscene',
+        bg:'#c4a265',
+        title:'Meeting Mater',
+        text:'"My name is Mater. Like tuh-mater, but without the tuh!" The rusty tow truck befriends Lightning. "We\'re gonna be best friends!"',
+        speaker:'mater',
+    },
+    {
+        type:'tipping',
+        title:'Tractor Tipping!',
+        text:'Sneak up to the tractors and honk to tip them! But watch out for Frank the combine harvester!',
+    },
+    {
+        type:'cutscene',
+        bg:'#1a1a3e',
+        title:'The Challenge',
+        text:'Lightning brags he can beat anyone. Doc Hudson challenges him to a race at Willy\'s Butte. "If you win, you go. If I win, you stay and finish the road MY way."',
+        speaker:'doc',
+    },
+    {
+        type:'race',
+        title:'Willy\'s Butte - Doc\'s Challenge',
+        text:'Race Doc Hudson around the dirt track at Willy\'s Butte! Watch out for the turn!',
+        track:'willys',
+        laps:1,
+        opponents:['doc'],
+        bg:'#c4a265',
+        trackColor:'#9e7c4f',
+        mustWin: false,
+        storyLose: true, // story expects you to lose
+    },
+    {
+        type:'cutscene',
+        bg:'#c4a265',
+        title:'Into the Cactus!',
+        text:'Lightning flies off the turn and crashes into a cactus patch! Doc wins easily. "You got a lot to learn, rookie." The dirt track was too much for Lightning\'s racing tires.',
+        speaker:'doc',
+    },
+    // ===== ACT 2B: Learning & Growing =====
+    {
+        type:'paving',
+        title:'Fix the Road (For Real This Time)',
+        text:'This time, do it RIGHT. Carefully pave the road smooth and proper. The townsfolk are watching!',
+        length: 15,
+    },
+    {
+        type:'cutscene',
+        bg:'#c4a265',
+        title:'The Road is Beautiful!',
+        text:'Lightning does an amazing job this time. The road is smooth and perfect! The townsfolk start to like him. They start fixing up their shops along the newly paved road.',
+        speaker:'sally',
+    },
+    {
+        type:'driving',
+        title:'A Drive with Sally',
+        text:'Sally takes Lightning on a scenic drive through Ornament Valley. Enjoy the beautiful desert scenery!',
+        bg:'#e8c87a',
+        roadColor:'#9e7c4f',
+        length: 600,
+        obstacles: false,
+        theme:'sunset',
+    },
+    {
+        type:'cutscene',
+        bg:'#d4725a',
+        title:'The Secret',
+        text:'Lightning sneaks into Doc\'s garage and discovers three Piston Cup trophies! Doc Hudson is actually THE HUDSON HORNET - the greatest race car ever! But Doc quit after a terrible crash...',
+        speaker:'mcqueen',
+    },
+    {
+        type:'cutscene',
+        bg:'#c4a265',
+        title:'Training with Doc',
+        text:'"I\'ll teach you... if you listen." Doc agrees to train Lightning for the big race. "Turn right to go left. You\'ll understand one day."',
+        speaker:'doc',
+    },
+    {
+        type:'race',
+        title:'Training at Willy\'s Butte',
+        text:'Practice Doc\'s technique! "Turn right to go left!" Master the dirt track this time!',
+        track:'willys',
+        laps:2,
+        opponents:['doc'],
+        bg:'#c4a265',
+        trackColor:'#9e7c4f',
+        mustWin: true,
+    },
+    // ===== ACT 3: The Big Race =====
+    {
+        type:'cutscene',
+        bg:'#1a1a3e',
+        title:'Found!',
+        text:'The media finds Lightning in Radiator Springs! Reporters, cameras, and Mack the truck flood the town. Lightning has to leave for California... but he doesn\'t want to go.',
+        speaker:'mcqueen',
+    },
+    {
+        type:'cutscene',
+        bg:'#1a1a2e',
+        title:'The Piston Cup - Los Angeles',
+        text:'The Los Angeles International Speedway. The biggest race of the year. Lightning looks at the crowd... but his mind is back in Radiator Springs with his friends.',
+        speaker:'mcqueen',
+    },
+    {
+        type:'cutscene',
+        bg:'#4a7c59',
+        title:'His Crew Shows Up!',
+        text:'"I didn\'t come all this way to see you quit!" Doc Hudson arrives as Lightning\'s crew chief! Mater, Sally, and all of Radiator Springs are in the pits! Lightning has a real team now!',
+        speaker:'doc',
+    },
+    {
+        type:'race',
+        title:'The Piston Cup - Final Race!',
+        text:'This is it! The final race for the Piston Cup! Remember what Doc taught you!',
+        track:'speedway_final',
+        laps:3,
+        opponents:['chick','king'],
+        bg:'#4a7c59',
+        trackColor:'#444',
+        mustWin: true,
+    },
+    {
+        type:'cutscene',
+        bg:'#4a7c59',
+        title:'Chick\'s Dirty Move!',
+        text:'Chick Hicks slams into The King, sending him into a terrible crash! The King tumbles across the track, just like Doc\'s crash years ago...',
+        speaker:'mcqueen',
+    },
+    {
+        type:'driving',
+        title:'The Right Thing',
+        text:'Lightning stops just before the finish line. Drive back and push The King across the line. Winning isn\'t everything.',
+        bg:'#4a7c59',
+        roadColor:'#444',
+        length: 400,
+        obstacles: false,
+        theme:'heroic',
+    },
+    {
+        type:'cutscene',
+        bg:'#ffd166',
+        title:'A True Champion',
+        text:'Lightning pushes The King across the finish line. Chick wins the Piston Cup... but nobody cares. The crowd cheers for Lightning! "There\'s a lot more to racing than just winning."',
+        speaker:'mcqueen',
+    },
+    {
+        type:'cutscene',
+        bg:'#c4a265',
+        title:'Home',
+        text:'Lightning turns down the big Dinoco sponsorship. He moves his racing headquarters to Radiator Springs. He finally found where he belongs - with his friends.',
+        speaker:'mcqueen',
+    },
+    {
+        type:'cutscene',
+        bg:'#d4725a',
+        title:'THE END',
+        subtitle:'Ka-Chow!',
+        text:'Thanks for playing Cars: The Game! You experienced the whole story of how a selfish rookie learned that life isn\'t just about trophies - it\'s about the people you meet along the way.',
+        speaker:'mcqueen',
+        isEnd: true,
+    }
+];
+
+// ====== GAME STATE ======
+let scene = -1; // -1 = title screen
+let sceneState = {}; // per-scene state
+let dt = 0;
+let lastTime = 0;
+let boostAmount = 3; // boost charges
+let boostActive = 0; // boost timer
+let boostBtn = null;
+
+// ====== SCENE: CUTSCENE ======
+function initCutscene(s) {
+    return { timer:0, charsDone:false, ready:false };
+}
+function updateCutscene(s, st) {
+    st.timer += dt;
+    if(st.timer > s.text.length/30 + 1) st.ready = true;
+}
+function drawCutscene(s, st) {
+    updateSizes();
+    // Background
+    X.fillStyle = s.bg||'#1a1a2e';
+    X.fillRect(0,0,W,H);
+
+    // Decorative elements
+    if(s.isEnd){
+        const t=Date.now()/1000;
+        for(let i=0;i<50;i++){
+            const x=((Math.sin(i*3.7+t)+1)/2)*W;
+            const y=((i*67+t*60)%H);
+            X.fillStyle=['#e63946','#f4a261','#ffd166','#2a9d8f','#4361ee'][i%5];
+            X.fillRect(x,y,6,10);
+        }
+    }
+
+    // Character speaking
+    if(s.speaker && CHARS[s.speaker]){
+        const ch = CHARS[s.speaker];
+        const carW = Math.min(W,H)*0.07;
+        drawCar(W/2, H*0.22, -Math.PI/2, carW, ch.color, ch.accent, ch.num, 0);
+        drawText(ch.name, W/2, H*0.22+carW*1.5, fs*0.8, ch.color);
+    }
+
+    // Title
+    if(s.title){
+        const titleSize = s.isEnd ? fs*3 : (s.title==='CARS' ? fs*4 : fs*1.8);
+        const titleColor = s.title==='CARS'||s.isEnd ? '#e63946' : '#f4a261';
+        drawText(s.title, W/2, s.speaker?H*0.06:H*0.12, titleSize, titleColor);
+    }
+    if(s.subtitle){
+        drawText(s.subtitle, W/2, (s.speaker?H*0.06:H*0.12)+fs*2.5, fs*1.3, '#ffd166');
+    }
+
+    // Story text with typewriter effect
+    const chars = Math.floor(st.timer * 30);
+    const textY = s.speaker ? H*0.42 : H*0.3;
+    wrapText(s.text, W/2, textY, W*0.85, fs*1.4, fs*0.9, '#ddd', chars);
+
+    // Continue prompt
+    if(st.ready){
+        const pulse = Math.sin(Date.now()/300)*0.3+0.7;
+        X.globalAlpha = pulse;
+        drawText('Tap to continue...', W/2, H*0.92, fs*0.8, '#aaa');
+        X.globalAlpha = 1;
+    }
+}
+function tapCutscene(s, st) {
+    if(st.ready){ if(s.isEnd){ scene=-1; } else { nextScene(); } }
+    else { st.timer = s.text.length/30 + 2; st.ready=true; }
+}
+
+// ====== SCENE: RACE ======
+function catmullRom(p0,p1,p2,p3,t){
+    const t2=t*t, t3=t2*t;
+    return {
+        x:0.5*((2*p1.x)+(-p0.x+p2.x)*t+(2*p0.x-5*p1.x+4*p2.x-p3.x)*t2+(-p0.x+3*p1.x-3*p2.x+p3.x)*t3),
+        y:0.5*((2*p1.y)+(-p0.y+p2.y)*t+(2*p0.y-5*p1.y+4*p2.y-p3.y)*t2+(-p0.y+3*p1.y-3*p2.y+p3.y)*t3)
+    };
+}
+function makeTrackPts(wps, res=30){
+    const pts=[]; const n=wps.length;
+    for(let i=0;i<n;i++){
+        const p0=wps[(i-1+n)%n], p1=wps[i], p2=wps[(i+1)%n], p3=wps[(i+2)%n];
+        for(let t=0;t<1;t+=1/res) pts.push(catmullRom(p0,p1,p2,p3,t));
+    }
+    return pts;
+}
+function getTrackWaypoints(type){
+    const cx=W/2, cy=H/2;
+    switch(type){
+        case 'speedway': case 'speedway_final': return [
+            {x:cx,y:cy-H*0.32},{x:cx+W*0.15,y:cy-H*0.31},{x:cx+W*0.32,y:cy-H*0.2},
+            {x:cx+W*0.38,y:cy},{x:cx+W*0.32,y:cy+H*0.2},{x:cx+W*0.15,y:cy+H*0.31},
+            {x:cx,y:cy+H*0.32},{x:cx-W*0.15,y:cy+H*0.31},{x:cx-W*0.32,y:cy+H*0.2},
+            {x:cx-W*0.38,y:cy},{x:cx-W*0.32,y:cy-H*0.2},{x:cx-W*0.15,y:cy-H*0.31}
+        ];
+        case 'willys': return [
+            {x:cx,y:cy-H*0.28},{x:cx+W*0.25,y:cy-H*0.15},{x:cx+W*0.3,y:cy+H*0.05},
+            {x:cx+W*0.1,y:cy+H*0.15},{x:cx,y:cy+H*0.05},{x:cx-W*0.1,y:cy+H*0.15},
+            {x:cx-W*0.3,y:cy+H*0.05},{x:cx-W*0.25,y:cy-H*0.15}
+        ];
+        default: return [
+            {x:cx,y:cy-H*0.3},{x:cx+W*0.3,y:cy},{x:cx,y:cy+H*0.3},{x:cx-W*0.3,y:cy}
+        ];
+    }
+}
+
+function initRace(s){
+    updateSizes();
+    const wps = getTrackWaypoints(s.track);
+    const pts = makeTrackPts(wps);
+    const tw = Math.min(W,H)*0.08;
+    const cars = [];
+    // Player
+    cars.push({ charKey:'mcqueen', ch:CHARS.mcqueen, isPlayer:true, x:0, y:0, angle:0, speed:0,
+        maxSpeed: 3+CHARS.mcqueen.speed*0.5, progress:0, lastProgress:0, lap:0, finished:false, finishPlace:0, finishTime:0,
+        aiSkill:0, aiWobble:0, dust:[] });
+    // Opponents
+    for(const key of s.opponents){
+        const ch = CHARS[key];
+        cars.push({ charKey:key, ch, isPlayer:false, x:0, y:0, angle:0, speed:0,
+            maxSpeed: 3+ch.speed*0.5, progress:0, lastProgress:0, lap:0, finished:false, finishPlace:0, finishTime:0,
+            aiSkill: 0.65+Math.random()*0.3, aiWobble:Math.random()*Math.PI*2, dust:[] });
+    }
+    // Position them
+    for(let i=0;i<cars.length;i++){
+        const prog = i*0.015;
+        cars[i].progress = prog; cars[i].lastProgress = prog;
+        const idx = Math.floor(prog*pts.length)%pts.length;
+        const next = (idx+1)%pts.length;
+        cars[i].x = pts[idx].x; cars[i].y = pts[idx].y;
+        cars[i].angle = Math.atan2(pts[next].y-pts[idx].y, pts[next].x-pts[idx].x);
+        // Lateral offset
+        const perp = cars[i].angle + Math.PI/2;
+        cars[i].x += Math.cos(perp)*(i%2===0?-1:1)*tw*0.2;
+        cars[i].y += Math.sin(perp)*(i%2===0?-1:1)*tw*0.2;
+    }
+    boostAmount = 3;
+    boostActive = 0;
+    return { pts, tw, cars, countdown:4, raceTime:0, placeCounter:0, finished:false, playerPlace:0 };
+}
+
+function closestProg(pts, x, y){
+    let best=Infinity, bi=0;
+    for(let i=0;i<pts.length;i++){
+        const d=(pts[i].x-x)**2+(pts[i].y-y)**2;
+        if(d<best){best=d;bi=i;}
+    }
+    return bi/pts.length;
+}
+function distTrack(pts,x,y){
+    let best=Infinity;
+    for(let i=0;i<pts.length;i+=3){
+        const d=Math.sqrt((pts[i].x-x)**2+(pts[i].y-y)**2);
+        if(d<best) best=d;
+    }
+    return best;
+}
+
+function updateRace(s, st){
+    updateSizes();
+    if(st.countdown>0){ st.countdown-=dt; return; }
+    st.raceTime+=dt;
+    boostActive = Math.max(0, boostActive-dt);
+
+    const pts=st.pts, tw=st.tw, cars=st.cars;
+    const totalLaps=s.laps;
+    const carW=Math.min(W,H)*0.04;
+    const turnSpd=0.035;
+
+    for(const car of cars){
+        if(car.finished) continue;
+
+        if(car.isPlayer){
+            // AUTO FORWARD
+            const speedBoost = boostActive>0 ? 1.5 : 1;
+            car.speed += 0.04 * speedBoost;
+            car.speed = Math.min(car.speed, car.maxSpeed * speedBoost);
+
+            // TILT or keyboard/touch steering
+            let steer = 0;
+            if(tiltEnabled){ steer = tiltAngle; }
+            if(keys['ArrowLeft']||keys['a']) steer = -1;
+            if(keys['ArrowRight']||keys['d']) steer = 1;
+            // Touch: left half = left, right half = right (excluding boost button area)
+            const touchArr = Object.values(touches);
+            for(const t of touchArr){
+                if(t.y > H*0.7) continue; // ignore bottom area touches for steering
+                if(t.x < W*0.35) steer = -1;
+                else if(t.x > W*0.65) steer = 1;
+            }
+            car.angle += steer * turnSpd * Math.min(1, car.speed/2);
+
+            // Brake with down/s
+            if(keys['ArrowDown']||keys['s']) car.speed *= 0.95;
+        } else {
+            // AI
+            car.aiWobble+=0.01;
+            const look = 0.03+(car.speed/car.maxSpeed)*0.04;
+            const wobble = Math.sin(car.aiWobble)*tw*0.15;
+            const tProg = (car.progress+look)%1;
+            const tIdx = Math.floor(tProg*pts.length)%pts.length;
+            const target = {x:pts[tIdx].x+wobble, y:pts[tIdx].y};
+            const tAngle = Math.atan2(target.y-car.y, target.x-car.x);
+            let aDiff = tAngle-car.angle;
+            while(aDiff>Math.PI) aDiff-=Math.PI*2;
+            while(aDiff<-Math.PI) aDiff+=Math.PI*2;
+            car.angle += aDiff*turnSpd*2*car.aiSkill;
+            const sharp = Math.abs(aDiff);
+            let tSpeed = car.maxSpeed*car.aiSkill;
+            if(sharp>0.3) tSpeed*=0.7; if(sharp>0.6) tSpeed*=0.6;
+            if(car.speed<tSpeed) car.speed+=0.04*car.aiSkill; else car.speed*=0.98;
+        }
+
+        // Physics
+        const offRoad = distTrack(pts,car.x,car.y)>tw*0.7;
+        car.speed *= offRoad ? 0.95 : 0.985;
+        car.speed = Math.max(0, Math.min(car.maxSpeed*(boostActive>0&&car.isPlayer?1.5:1), car.speed));
+        car.x += Math.cos(car.angle)*car.speed;
+        car.y += Math.sin(car.angle)*car.speed;
+        car.x = Math.max(carW, Math.min(W-carW, car.x));
+        car.y = Math.max(carW, Math.min(H-carW, car.y));
+
+        // Collisions
+        for(const other of cars){
+            if(other===car) continue;
+            const dx=other.x-car.x, dy=other.y-car.y;
+            const dist=Math.sqrt(dx*dx+dy*dy);
+            if(dist<carW*2.5 && dist>0){
+                const push=(carW*2.5-dist)*0.5;
+                car.x-=dx/dist*push; car.y-=dy/dist*push;
+                other.x+=dx/dist*push; other.y+=dy/dist*push;
+                car.speed*=0.95; other.speed*=0.95;
+            }
+        }
+
+        // Progress & laps
+        car.lastProgress = car.progress;
+        car.progress = closestProg(pts, car.x, car.y);
+        if(car.lastProgress>0.9 && car.progress<0.1){
+            car.lap++;
+            if(car.lap>=totalLaps){ car.finished=true; car.finishTime=st.raceTime; st.placeCounter++; car.finishPlace=st.placeCounter; if(car.isPlayer) st.playerPlace=st.placeCounter; }
+        } else if(car.lastProgress<0.1 && car.progress>0.9){ car.lap=Math.max(0,car.lap-1); }
+
+        // Dust
+        if(car.speed>1.5 && Math.random()<0.2){
+            car.dust.push({x:car.x-Math.cos(car.angle)*carW, y:car.y-Math.sin(car.angle)*carW, life:1, size:carW*0.3+Math.random()*carW*0.2, vx:(Math.random()-0.5)*0.5, vy:(Math.random()-0.5)*0.5});
+        }
+        for(let i=car.dust.length-1;i>=0;i--){
+            car.dust[i].life-=0.02; car.dust[i].x+=car.dust[i].vx; car.dust[i].y+=car.dust[i].vy; car.dust[i].size*=1.02;
+            if(car.dust[i].life<=0) car.dust.splice(i,1);
+        }
+    }
+
+    // Check race end
+    if(cars[0].finished && !st.finished){
+        st.finished=true;
+        st.finishTimer=0;
+    }
+    if(st.finished){
+        st.finishTimer = (st.finishTimer||0)+dt;
+        if(st.finishTimer>3){
+            for(const c of cars){ if(!c.finishPlace){ st.placeCounter++; c.finishPlace=st.placeCounter; } }
+            // Determine next
+            const won = st.playerPlace===1;
+            if(s.storyLose || won || !s.mustWin){ nextScene(); }
+            else { /* retry */ sceneState = initRace(s); }
+        }
+    }
+}
+
+function drawRace(s, st){
+    updateSizes();
+    const pts=st.pts, tw=st.tw, cars=st.cars;
+    const carW = Math.min(W,H)*0.04;
+
+    // BG
+    X.fillStyle=s.bg; X.fillRect(0,0,W,H);
+
+    // Scenery
+    const isDirt = s.track==='willys';
+    const seed=42;
+    for(let i=0;i<20;i++){
+        const rx=((seed*(i+1)*7)%1000)/1000*W;
+        const ry=((seed*(i+1)*13)%1000)/1000*H;
+        if(distTrack(pts,rx,ry)>tw*1.5){
+            if(isDirt){
+                X.fillStyle='#2d6a4f'; X.fillRect(rx-3,ry-15,6,20); X.fillRect(rx-10,ry-10,8,4); X.fillRect(rx+3,ry-8,8,4);
+            } else {
+                X.fillStyle='#2d5a3f'; X.beginPath(); X.arc(rx,ry,10,0,Math.PI*2); X.fill();
+            }
+        }
+    }
+
+    // Track border
+    X.strokeStyle=isDirt?'#8b6914':'#cc0000'; X.lineWidth=tw+8; X.lineCap='round'; X.lineJoin='round';
+    X.beginPath(); X.moveTo(pts[0].x,pts[0].y);
+    for(let i=1;i<pts.length;i++) X.lineTo(pts[i].x,pts[i].y);
+    X.closePath(); X.stroke();
+    // Track
+    X.strokeStyle=s.trackColor; X.lineWidth=tw;
+    X.beginPath(); X.moveTo(pts[0].x,pts[0].y);
+    for(let i=1;i<pts.length;i++) X.lineTo(pts[i].x,pts[i].y);
+    X.closePath(); X.stroke();
+    // Center line
+    X.strokeStyle='#ffdd57'; X.lineWidth=2; X.setLineDash([15,15]);
+    X.beginPath(); X.moveTo(pts[0].x,pts[0].y);
+    for(let i=1;i<pts.length;i++) X.lineTo(pts[i].x,pts[i].y);
+    X.closePath(); X.stroke(); X.setLineDash([]);
+
+    // Start/finish
+    const sIdx=0, snIdx=1;
+    const sa=Math.atan2(pts[snIdx].y-pts[sIdx].y, pts[snIdx].x-pts[sIdx].x);
+    X.save(); X.translate(pts[0].x,pts[0].y); X.rotate(sa);
+    const cs=tw/6;
+    for(let r=-3;r<=3;r++) for(let c=-1;c<=1;c++){
+        X.fillStyle=(r+c)%2===0?'white':'black';
+        X.fillRect(c*cs,r*cs,cs,cs);
+    }
+    X.restore();
+
+    // Cars
+    for(const car of cars){
+        for(const d of car.dust){ X.globalAlpha=d.life*0.4; X.fillStyle='#d4a373'; X.beginPath(); X.arc(d.x,d.y,d.size,0,Math.PI*2); X.fill(); }
+        X.globalAlpha=1;
+        drawCar(car.x, car.y, car.angle+Math.PI/2, carW, car.ch.color, car.ch.accent, car.ch.num, 0);
+    }
+
+    // HUD
+    const player=cars[0];
+    const positions=cars.slice().sort((a,b)=>{ if(a.lap!==b.lap) return b.lap-a.lap; return b.progress-a.progress; });
+    const playerPos=positions.indexOf(player)+1;
+    X.fillStyle='rgba(0,0,0,0.6)'; X.fillRect(0,0,W,fs*2.5);
+    drawText(`Lap ${Math.min(player.lap+1,s.laps)}/${s.laps}`, 10, fs*1.2, fs, 'white', 'left');
+    const posStr=['','1st','2nd','3rd','4th','5th','6th'][playerPos]||playerPos+'th';
+    drawText(posStr, W/2, fs*1.2, fs, playerPos===1?'#ffd166':'white');
+    const mins=Math.floor(st.raceTime/60), secs=Math.floor(st.raceTime%60);
+    drawText(`${mins}:${secs.toString().padStart(2,'0')}`, W-10, fs*1.2, fs, 'white', 'right');
+
+    // Boost button
+    const bw=Math.min(W,H)*0.15, bh=bw*0.7;
+    const bx=W/2, by=H-bh*0.8;
+    X.globalAlpha = boostAmount>0?0.7:0.3;
+    X.fillStyle = boostActive>0?'#ffd166':'#e63946';
+    X.beginPath(); X.roundRect(bx-bw/2,by-bh/2,bw,bh,12); X.fill();
+    drawText(`BOOST x${boostAmount}`, bx, by, bh*0.3, 'white');
+    X.globalAlpha=1;
+    boostBtn = {x:bx-bw/2, y:by-bh/2, w:bw, h:bh};
+
+    // Steer hints
+    if(!tiltEnabled){
+        X.globalAlpha=0.3;
+        drawText('< TAP LEFT', W*0.15, H*0.5, fs*0.7, 'white');
+        drawText('TAP RIGHT >', W*0.85, H*0.5, fs*0.7, 'white');
+        X.globalAlpha=1;
+    }
+
+    // Countdown
+    if(st.countdown>0){
+        const cn=Math.ceil(st.countdown);
+        const ct=cn>3?'READY':cn>0?cn.toString():'GO!';
+        const sc=1+(st.countdown%1)*0.3;
+        X.save(); X.translate(W/2,H/2); X.scale(sc,sc);
+        drawText(ct, 0, 0, fs*4, cn>0?'#e63946':'#2a9d8f');
+        X.restore();
+    }
+
+    // Finish banner
+    if(st.finished){
+        X.fillStyle='rgba(0,0,0,0.5)';
+        const bh2=Math.min(W,H)*0.08;
+        X.fillRect(0,H/2-bh2/2,W,bh2);
+        const pStr=st.playerPlace===1?'KA-CHOW! YOU WIN!':`Finished ${posStr}!`;
+        drawText(pStr, W/2, H/2, bh2*0.6, st.playerPlace===1?'#ffd166':'white');
+    }
+}
+function tapRace(s, st){
+    if(boostBtn && tapX>=boostBtn.x && tapX<=boostBtn.x+boostBtn.w && tapY>=boostBtn.y && tapY<=boostBtn.y+boostBtn.h){
+        if(boostAmount>0 && boostActive<=0){
+            boostAmount--; boostActive=2;
+        }
+    }
+    // Keyboard boost
+    if(keys[' ']){ keys[' ']=false; if(boostAmount>0&&boostActive<=0){ boostAmount--; boostActive=2; } }
+}
+
+// ====== SCENE: DRIVING ======
+function initDriving(s){
+    updateSizes();
+    return { playerX:W/2, dist:0, obstacles:[], nextObs:100, score:0, done:false, speed:3 };
+}
+function updateDriving(s, st){
+    updateSizes();
+    const roadW = W*0.5;
+    st.speed = 3 + st.dist/300;
+    boostActive = Math.max(0, boostActive-dt);
+    const spd = st.speed * (boostActive>0?1.5:1);
+    st.dist += spd;
+
+    // Steering
+    let steer=0;
+    if(tiltEnabled) steer=tiltAngle*8;
+    if(keys['ArrowLeft']||keys['a']) steer=-5;
+    if(keys['ArrowRight']||keys['d']) steer=5;
+    const touchArr = Object.values(touches);
+    for(const t of touchArr){
+        if(t.y>H*0.7) continue;
+        if(t.x<W*0.35) steer=-5;
+        else if(t.x>W*0.65) steer=5;
+    }
+    st.playerX += steer;
+    st.playerX = Math.max(W/2-roadW/2+20, Math.min(W/2+roadW/2-20, st.playerX));
+
+    // Obstacles
+    if(s.obstacles){
+        st.nextObs-=spd;
+        if(st.nextObs<=0){
+            st.obstacles.push({x:W/2-roadW/2+Math.random()*roadW, y:-30, type:Math.random()<0.3?'boost':'cone'});
+            st.nextObs=80+Math.random()*120;
+        }
+        for(let i=st.obstacles.length-1;i>=0;i--){
+            st.obstacles[i].y+=spd;
+            if(st.obstacles[i].y>H+30){ st.obstacles.splice(i,1); continue; }
+            const dx=st.obstacles[i].x-st.playerX;
+            if(Math.abs(dx)<20 && st.obstacles[i].y>H*0.7 && st.obstacles[i].y<H*0.85){
+                if(st.obstacles[i].type==='boost'){ boostActive=1.5; st.obstacles.splice(i,1); }
+                else { st.speed*=0.5; st.obstacles.splice(i,1); }
+            }
+        }
+    }
+
+    if(st.dist>=s.length) st.done=true;
+    if(st.done) nextScene();
+}
+function drawDriving(s, st){
+    updateSizes();
+    const roadW=W*0.5;
+
+    // Sky/bg
+    if(s.theme==='night'){ X.fillStyle='#0a0a2e'; }
+    else if(s.theme==='sunset'){ const g=X.createLinearGradient(0,0,0,H); g.addColorStop(0,'#ff7b54'); g.addColorStop(0.4,'#ffb26b'); g.addColorStop(1,'#c4a265'); X.fillStyle=g; }
+    else if(s.theme==='heroic'){ const g=X.createLinearGradient(0,0,0,H); g.addColorStop(0,'#4a7c59'); g.addColorStop(1,'#2a4a35'); X.fillStyle=g; }
+    else { X.fillStyle=s.bg; }
+    X.fillRect(0,0,W,H);
+
+    // Stars at night
+    if(s.theme==='night'){
+        X.fillStyle='white';
+        for(let i=0;i<30;i++){
+            const sx=((i*137)%W), sy=((i*97)%H*0.4);
+            X.globalAlpha=0.3+Math.sin(Date.now()/500+i)*0.3;
+            X.fillRect(sx,sy,2,2);
+        }
+        X.globalAlpha=1;
+    }
+
+    // Scenery (mountains/mesas)
+    if(s.theme==='sunset'){
+        X.fillStyle='#8b5e3c';
+        for(let i=0;i<5;i++){
+            const mx=i*W/4-50+Math.sin(i)*30, mw=W*0.2, mh=H*0.15;
+            X.beginPath(); X.moveTo(mx,H*0.35); X.lineTo(mx+mw/2,H*0.35-mh); X.lineTo(mx+mw,H*0.35); X.fill();
+        }
+    }
+
+    // Road
+    const rl=W/2-roadW/2, rr=W/2+roadW/2;
+    X.fillStyle=s.roadColor||'#444'; X.fillRect(rl,0,roadW,H);
+    // Road edges
+    X.fillStyle='#fff'; X.fillRect(rl-4,0,4,H); X.fillRect(rr,0,4,H);
+    // Lane markings (moving)
+    X.fillStyle='#ffdd57';
+    for(let y=-60;y<H;y+=80){
+        const my=(y+st.dist*10)%H - 60;
+        X.fillRect(W/2-2, my, 4, 40);
+    }
+
+    // Obstacles
+    for(const ob of st.obstacles){
+        if(ob.type==='boost'){
+            X.fillStyle='#ffd166'; X.beginPath();
+            X.moveTo(ob.x,ob.y-12); X.lineTo(ob.x+8,ob.y); X.lineTo(ob.x+3,ob.y); X.lineTo(ob.x+10,ob.y+12);
+            X.lineTo(ob.x-2,ob.y+3); X.lineTo(ob.x+3,ob.y+3); X.lineTo(ob.x-5,ob.y-12); X.fill();
+        } else {
+            X.fillStyle='#e63946'; X.beginPath(); X.arc(ob.x,ob.y,10,0,Math.PI*2); X.fill();
+            X.fillStyle='white'; X.font='bold 10px Arial'; X.textAlign='center'; X.textBaseline='middle'; X.fillText('!',ob.x,ob.y);
+        }
+    }
+
+    // Player car
+    const carW=Math.min(W,H)*0.05;
+    drawCar(st.playerX, H*0.78, 0, carW, CHARS.mcqueen.color, CHARS.mcqueen.accent, '95', 0);
+
+    // Boost effect
+    if(boostActive>0){
+        X.globalAlpha=0.4; X.fillStyle='#ffd166';
+        for(let i=0;i<5;i++){
+            const fx=st.playerX-8+Math.random()*16;
+            const fy=H*0.78+carW+Math.random()*carW;
+            X.beginPath(); X.arc(fx,fy,4+Math.random()*6,0,Math.PI*2); X.fill();
+        }
+        X.globalAlpha=1;
+    }
+
+    // HUD
+    X.fillStyle='rgba(0,0,0,0.5)'; X.fillRect(0,0,W,fs*2.5);
+    drawText(s.title, W/2, fs*1.2, fs, '#f4a261');
+    // Progress bar
+    const prog=st.dist/s.length;
+    X.fillStyle='#333'; X.fillRect(W*0.1,fs*2, W*0.8, fs*0.4);
+    X.fillStyle='#2a9d8f'; X.fillRect(W*0.1,fs*2, W*0.8*prog, fs*0.4);
+
+    // Boost btn
+    const bw=Math.min(W,H)*0.15, bh=bw*0.7, bx=W/2, by=H-bh*0.8;
+    X.globalAlpha=boostAmount>0?0.7:0.3;
+    X.fillStyle=boostActive>0?'#ffd166':'#e63946';
+    X.beginPath(); X.roundRect(bx-bw/2,by-bh/2,bw,bh,12); X.fill();
+    drawText(`BOOST x${boostAmount}`, bx, by, bh*0.3, 'white');
+    X.globalAlpha=1;
+    boostBtn={x:bx-bw/2,y:by-bh/2,w:bw,h:bh};
+
+    if(!tiltEnabled){
+        X.globalAlpha=0.3;
+        drawText('< TAP LEFT', W*0.15, H*0.5, fs*0.7, 'white');
+        drawText('TAP RIGHT >', W*0.85, H*0.5, fs*0.7, 'white');
+        X.globalAlpha=1;
+    }
+}
+function tapDriving(s,st){
+    if(boostBtn && tapX>=boostBtn.x && tapX<=boostBtn.x+boostBtn.w && tapY>=boostBtn.y && tapY<=boostBtn.y+boostBtn.h){
+        if(boostAmount>0&&boostActive<=0){ boostAmount--; boostActive=2; }
+    }
+    if(keys[' ']){ keys[' ']=false; if(boostAmount>0&&boostActive<=0){ boostAmount--; boostActive=2; } }
+}
+
+// ====== SCENE: PAVING ======
+function initPaving(s){
+    updateSizes();
+    const segs = [];
+    for(let i=0;i<s.length;i++){
+        segs.push({x: W*0.1+i*(W*0.8/s.length), filled:0, width:W*0.8/s.length});
+    }
+    return { segs, bessieX:W*0.1, done:false, score:0 };
+}
+function updatePaving(s, st){
+    updateSizes();
+    // Move Bessie with touch/tilt
+    let move=0;
+    if(tiltEnabled) move=tiltAngle*5;
+    if(keys['ArrowRight']||keys['d']) move=4;
+    if(keys['ArrowLeft']||keys['a']) move=-4;
+    const touchArr=Object.values(touches);
+    for(const t of touchArr){
+        if(t.y<H*0.5){
+            move = (t.x-st.bessieX)*0.05;
+        }
+    }
+    st.bessieX += move;
+    st.bessieX = Math.max(W*0.08, Math.min(W*0.92, st.bessieX));
+
+    // Fill segments
+    for(const seg of st.segs){
+        if(st.bessieX>=seg.x && st.bessieX<=seg.x+seg.width){
+            seg.filled = Math.min(1, seg.filled+dt*0.8);
+        }
+    }
+
+    // Check done
+    if(st.segs.every(seg=>seg.filled>=0.95)){
+        st.done=true;
+        setTimeout(()=>nextScene(), 1500);
+    }
+}
+function drawPaving(s, st){
+    updateSizes();
+    // Desert bg
+    X.fillStyle='#c4a265'; X.fillRect(0,0,W,H);
+    // Sky
+    const g=X.createLinearGradient(0,0,0,H*0.4);
+    g.addColorStop(0,'#87CEEB'); g.addColorStop(1,'#e8c87a');
+    X.fillStyle=g; X.fillRect(0,0,W,H*0.4);
+
+    // Buildings
+    const bldgs = ['Flo\'s','Ramone\'s','Doc\'s','Sarge\'s','Fillmore\'s'];
+    for(let i=0;i<bldgs.length;i++){
+        const bx=W*0.1+i*W*0.17;
+        X.fillStyle=['#d4725a','#7b68ee','#1d3557','#556b2f','#daa520'][i];
+        X.fillRect(bx,H*0.28,W*0.12,H*0.15);
+        X.fillStyle='#333'; X.fillRect(bx+W*0.03,H*0.35,W*0.06,H*0.08);
+        drawText(bldgs[i], bx+W*0.06, H*0.26, fs*0.5, '#fff');
+    }
+
+    // Road area
+    const ry=H*0.55, rh=H*0.15;
+    X.fillStyle='#8b7355'; X.fillRect(W*0.05, ry, W*0.9, rh);
+
+    // Segments
+    for(const seg of st.segs){
+        const fill = seg.filled;
+        // Unpaved
+        X.fillStyle='#6b5340'; X.fillRect(seg.x, ry, seg.width-2, rh);
+        // Paved overlay
+        if(fill>0){
+            X.fillStyle='#444'; X.globalAlpha=fill;
+            X.fillRect(seg.x, ry, seg.width-2, rh);
+            X.globalAlpha=1;
+        }
+    }
+
+    // Bessie (the paving machine)
+    const bw=Math.min(W,H)*0.06;
+    X.fillStyle='#8B0000';
+    X.fillRect(st.bessieX-bw, ry-bw*0.8, bw*2, bw*1.5);
+    X.fillStyle='#555';
+    X.fillRect(st.bessieX-bw*0.8, ry+rh*0.1, bw*1.6, bw*0.3);
+    // Smoke
+    X.fillStyle='rgba(100,100,100,0.4)';
+    X.beginPath(); X.arc(st.bessieX+Math.sin(Date.now()/200)*5, ry-bw*1.2, bw*0.3, 0, Math.PI*2); X.fill();
+
+    // Lightning attached
+    const carW=Math.min(W,H)*0.035;
+    drawCar(st.bessieX, ry+rh+carW*1.5, 0, carW, CHARS.mcqueen.color, CHARS.mcqueen.accent, '95', 0);
+
+    // Chain
+    X.strokeStyle='#888'; X.lineWidth=2;
+    X.beginPath(); X.moveTo(st.bessieX, ry+rh*0.5); X.lineTo(st.bessieX, ry+rh+carW*0.5); X.stroke();
+
+    // HUD
+    X.fillStyle='rgba(0,0,0,0.6)'; X.fillRect(0,0,W,fs*2.5);
+    drawText(s.title, W/2, fs*0.8, fs, '#f4a261');
+    const prog=st.segs.filter(s=>s.filled>=0.95).length/st.segs.length;
+    X.fillStyle='#333'; X.fillRect(W*0.2,fs*1.6,W*0.6,fs*0.5);
+    X.fillStyle='#2a9d8f'; X.fillRect(W*0.2,fs*1.6,W*0.6*prog,fs*0.5);
+    drawText(`${Math.floor(prog*100)}%`, W*0.87, fs*1.8, fs*0.6, 'white');
+
+    if(!tiltEnabled){
+        X.globalAlpha=0.4;
+        drawText('Drag or tilt to move Bessie!', W/2, H*0.9, fs*0.7, 'white');
+        X.globalAlpha=1;
+    }
+
+    if(st.done){
+        X.fillStyle='rgba(0,0,0,0.4)'; X.fillRect(0,H*0.4,W,H*0.2);
+        drawText('Road Complete!', W/2, H/2, fs*2, '#ffd166');
+    }
+}
+function tapPaving(s,st){}
+
+// ====== SCENE: TRACTOR TIPPING ======
+function initTipping(s){
+    updateSizes();
+    const tractors=[];
+    for(let i=0;i<8;i++){
+        tractors.push({
+            x: W*0.15+Math.random()*W*0.7,
+            y: H*0.2+Math.random()*H*0.5,
+            awake:false, tipped:false, alertTimer:0
+        });
+    }
+    return { playerX:W*0.1, playerY:H*0.85, tractors, tipped:0, frankX:-100, frankActive:false, frankSpeed:0, done:false, timer:30 };
+}
+function updateTipping(s, st){
+    updateSizes();
+    st.timer -= dt;
+
+    // Move player
+    let mx=0, my=0;
+    if(tiltEnabled){ mx=tiltAngle*4; }
+    if(keys['ArrowLeft']||keys['a']) mx=-3; if(keys['ArrowRight']||keys['d']) mx=3;
+    if(keys['ArrowUp']||keys['w']) my=-3; if(keys['ArrowDown']||keys['s']) my=3;
+    const touchArr=Object.values(touches);
+    for(const t of touchArr){
+        if(t.y<H*0.7){ // movement area
+            mx=(t.x-st.playerX)*0.05; my=(t.y-st.playerY)*0.05;
+        }
+    }
+    st.playerX=Math.max(20,Math.min(W-20,st.playerX+mx));
+    st.playerY=Math.max(20,Math.min(H-60,st.playerY+my));
+
+    // Tractor awareness
+    for(const tr of st.tractors){
+        if(tr.tipped) continue;
+        const dist=Math.sqrt((tr.x-st.playerX)**2+(tr.y-st.playerY)**2);
+        if(dist<60) tr.awake=true; else tr.awake=false;
+    }
+
+    // Frank
+    if(st.frankActive){
+        const dx=st.playerX-st.frankX, dy=st.playerY-(H*0.5);
+        const dist=Math.sqrt(dx*dx+dy*dy);
+        st.frankX+=dx/dist*st.frankSpeed;
+        st.frankSpeed=Math.min(4, st.frankSpeed+dt*0.5);
+        if(dist<40){ st.done=true; setTimeout(()=>nextScene(),1500); }
+    }
+    if(st.tipped>=6 && !st.frankActive){
+        st.frankActive=true; st.frankX=-50; st.frankSpeed=2;
+    }
+
+    if(st.timer<=0 || st.tipped>=st.tractors.length){
+        st.done=true; setTimeout(()=>nextScene(),1500);
+    }
+}
+function drawTipping(s, st){
+    updateSizes();
+    // Night field
+    X.fillStyle='#1a2a1a'; X.fillRect(0,0,W,H);
+    // Stars
+    for(let i=0;i<20;i++){
+        X.fillStyle=`rgba(255,255,255,${0.3+Math.sin(Date.now()/500+i)*0.2})`;
+        X.fillRect((i*137)%W, (i*97)%(H*0.3), 2, 2);
+    }
+    // Moon
+    X.fillStyle='#ffd166'; X.beginPath(); X.arc(W*0.85,H*0.08,20,0,Math.PI*2); X.fill();
+    // Grass
+    X.fillStyle='#2d4a2d'; X.fillRect(0,H*0.15,W,H*0.85);
+
+    // Tractors
+    for(const tr of st.tractors){
+        if(tr.tipped){
+            // Tipped over
+            X.save(); X.translate(tr.x,tr.y); X.rotate(Math.PI/2);
+            X.fillStyle='#8b4513'; X.fillRect(-12,-8,24,16);
+            X.fillStyle='#444'; X.beginPath(); X.arc(-8,10,6,0,Math.PI*2); X.fill();
+            X.beginPath(); X.arc(8,10,6,0,Math.PI*2); X.fill();
+            X.restore();
+            // Zzz
+            X.fillStyle='#aaa'; X.font=`${fs*0.5}px Arial`; X.textAlign='center';
+            X.fillText('zzZ', tr.x+15, tr.y-15);
+        } else {
+            // Standing
+            X.fillStyle='#8b4513'; X.fillRect(tr.x-12,tr.y-10,24,20);
+            X.fillStyle='#444'; X.beginPath(); X.arc(tr.x-8,tr.y+12,5,0,Math.PI*2); X.fill();
+            X.beginPath(); X.arc(tr.x+8,tr.y+12,5,0,Math.PI*2); X.fill();
+            // Eyes
+            if(tr.awake){
+                X.fillStyle='#ff0'; X.beginPath(); X.arc(tr.x-5,tr.y-5,4,0,Math.PI*2); X.fill();
+                X.beginPath(); X.arc(tr.x+5,tr.y-5,4,0,Math.PI*2); X.fill();
+                X.fillStyle='#000'; X.beginPath(); X.arc(tr.x-5,tr.y-5,2,0,Math.PI*2); X.fill();
+                X.beginPath(); X.arc(tr.x+5,tr.y-5,2,0,Math.PI*2); X.fill();
+            } else {
+                X.strokeStyle='#666'; X.lineWidth=2;
+                X.beginPath(); X.moveTo(tr.x-8,tr.y-5); X.lineTo(tr.x-2,tr.y-5); X.stroke();
+                X.beginPath(); X.moveTo(tr.x+2,tr.y-5); X.lineTo(tr.x+8,tr.y-5); X.stroke();
+            }
+        }
+    }
+
+    // Frank
+    if(st.frankActive){
+        X.fillStyle='#8b0000';
+        X.fillRect(st.frankX-30, H*0.4, 60, 40);
+        X.fillStyle='#cc0000'; X.fillRect(st.frankX-25, H*0.35, 50, 15);
+        // Angry eyes
+        X.fillStyle='#ff0'; X.beginPath(); X.arc(st.frankX-10,H*0.42,6,0,Math.PI*2); X.fill();
+        X.beginPath(); X.arc(st.frankX+10,H*0.42,6,0,Math.PI*2); X.fill();
+        X.fillStyle='red'; X.beginPath(); X.arc(st.frankX-10,H*0.42,3,0,Math.PI*2); X.fill();
+        X.beginPath(); X.arc(st.frankX+10,H*0.42,3,0,Math.PI*2); X.fill();
+        drawText('FRANK!', st.frankX, H*0.35-10, fs, '#ff0000');
+    }
+
+    // Player (Mater + Lightning)
+    const carW=Math.min(W,H)*0.03;
+    drawCar(st.playerX-carW*1.5, st.playerY, -Math.PI/2, carW, CHARS.mater.color, CHARS.mater.accent, '', 0);
+    drawCar(st.playerX+carW*1.5, st.playerY, -Math.PI/2, carW, CHARS.mcqueen.color, CHARS.mcqueen.accent, '95', 0);
+
+    // Honk zone indicator
+    X.strokeStyle='rgba(255,255,100,0.3)'; X.lineWidth=1;
+    X.beginPath(); X.arc(st.playerX,st.playerY,60,0,Math.PI*2); X.stroke();
+
+    // HUD
+    X.fillStyle='rgba(0,0,0,0.6)'; X.fillRect(0,0,W,fs*2.5);
+    drawText('Tractor Tipping!', W/2, fs*0.8, fs, '#ffd166');
+    drawText(`Tipped: ${st.tipped}/${st.tractors.length}`, W*0.2, fs*1.8, fs*0.7, 'white', 'left');
+    drawText(`Time: ${Math.max(0,Math.ceil(st.timer))}s`, W*0.8, fs*1.8, fs*0.7, 'white', 'right');
+
+    // Honk button
+    const bw=Math.min(W,H)*0.18, bh=bw*0.6;
+    const bx=W/2, by=H-bh*0.8;
+    X.globalAlpha=0.7; X.fillStyle='#ffd166';
+    X.beginPath(); X.roundRect(bx-bw/2,by-bh/2,bw,bh,12); X.fill();
+    drawText('HONK!', bx, by, bh*0.35, '#1a1a2e');
+    X.globalAlpha=1;
+    boostBtn={x:bx-bw/2,y:by-bh/2,w:bw,h:bh};
+
+    if(st.done){
+        X.fillStyle='rgba(0,0,0,0.5)'; X.fillRect(0,H*0.35,W,H*0.3);
+        drawText(st.frankActive?'RUN!! Frank is coming!':'Tractor Tipping Complete!', W/2, H/2, fs*1.5, '#ffd166');
+    }
+}
+function tapTipping(s, st){
+    // Honk - tip nearby tractors
+    if(boostBtn && tapX>=boostBtn.x && tapX<=boostBtn.x+boostBtn.w && tapY>=boostBtn.y && tapY<=boostBtn.y+boostBtn.h){
+        for(const tr of st.tractors){
+            if(!tr.tipped && Math.sqrt((tr.x-st.playerX)**2+(tr.y-st.playerY)**2)<70){
+                tr.tipped=true; st.tipped++;
+            }
+        }
+    }
+    if(keys[' ']){
+        keys[' ']=false;
+        for(const tr of st.tractors){
+            if(!tr.tipped && Math.sqrt((tr.x-st.playerX)**2+(tr.y-st.playerY)**2)<70){
+                tr.tipped=true; st.tipped++;
+            }
+        }
+    }
+}
+
+// ====== SCENE MANAGEMENT ======
+function nextScene(){
+    scene++;
+    if(scene>=SCENES.length){ scene=-1; return; }
+    const s=SCENES[scene];
+    switch(s.type){
+        case 'cutscene': sceneState=initCutscene(s); break;
+        case 'race': sceneState=initRace(s); break;
+        case 'driving': sceneState=initDriving(s); break;
+        case 'paving': sceneState=initPaving(s); break;
+        case 'tipping': sceneState=initTipping(s); break;
+    }
+    boostAmount=3;
+}
+
+// ====== TITLE SCREEN ======
+function drawTitle(){
+    updateSizes();
+    X.fillStyle='#1a1a2e'; X.fillRect(0,0,W,H);
+
+    // Animated road lines
+    const t=Date.now()/1000;
+    X.strokeStyle='#2a2a4e'; X.lineWidth=3;
+    for(let i=0;i<20;i++){
+        const y=((t*50+i*H/10)%H);
+        X.beginPath(); X.moveTo(W*0.3,y); X.lineTo(W*0.7,y); X.stroke();
+    }
+
+    // Lightning bolt
+    X.fillStyle='#ffd166';
+    const bx=W/2-fs*5, by=H*0.15;
+    X.beginPath(); X.moveTo(bx,by); X.lineTo(bx+20,by); X.lineTo(bx+8,by+16);
+    X.lineTo(bx+24,by+16); X.lineTo(bx-3,by+40); X.lineTo(bx+11,by+20);
+    X.lineTo(bx-7,by+20); X.closePath(); X.fill();
+
+    drawText('CARS', W/2, H*0.22, fs*4, '#e63946');
+    drawText('THE GAME', W/2, H*0.22+fs*3.5, fs*1.5, '#f4a261');
+
+    // Car parade
+    const carW=Math.min(W,H)*0.04;
+    const parade = ['mcqueen','mater','doc','sally','chick','king'];
+    for(let i=0;i<parade.length;i++){
+        const ch=CHARS[parade[i]];
+        const px=W*0.15+i*W*0.12+Math.sin(t+i)*5;
+        drawCar(px, H*0.52, -Math.PI/2, carW, ch.color, ch.accent, ch.num, Math.sin(t*2+i)*0.5);
+    }
+
+    // Start button
+    const btnW=W*0.5, btnH=fs*3;
+    X.fillStyle='#e63946';
+    X.beginPath(); X.roundRect(W/2-btnW/2, H*0.65, btnW, btnH, 15); X.fill();
+    drawText('PLAY STORY', W/2, H*0.65+btnH/2, fs*1.5, 'white');
+
+    drawText('Experience the whole movie!', W/2, H*0.82, fs*0.8, '#888');
+    drawText('Tilt your phone to steer - Auto drives forward', W/2, H*0.87, fs*0.6, '#666');
+    drawText('Ka-Chow! v2.0', W/2, H*0.95, fs*0.5, '#444');
+}
+
+// ====== MAIN LOOP ======
+function loop(timestamp){
+    dt = Math.min((timestamp-lastTime)/1000, 0.05);
+    lastTime = timestamp;
+
+    if(scene===-1){
+        drawTitle();
+    } else if(scene<SCENES.length) {
+        const s=SCENES[scene];
+        switch(s.type){
+            case 'cutscene': updateCutscene(s,sceneState); drawCutscene(s,sceneState); break;
+            case 'race': updateRace(s,sceneState); drawRace(s,sceneState); break;
+            case 'driving': updateDriving(s,sceneState); drawDriving(s,sceneState); break;
+            case 'paving': updatePaving(s,sceneState); drawPaving(s,sceneState); break;
+            case 'tipping': updateTipping(s,sceneState); drawTipping(s,sceneState); break;
+        }
+    }
+
+    // Handle taps
+    if(tapped){
+        tapped=false;
+        if(scene===-1){ nextScene(); }
+        else if(scene<SCENES.length){
+            const s=SCENES[scene];
+            switch(s.type){
+                case 'cutscene': tapCutscene(s,sceneState); break;
+                case 'race': tapRace(s,sceneState); break;
+                case 'driving': tapDriving(s,sceneState); break;
+                case 'paving': tapPaving(s,sceneState); break;
+                case 'tipping': tapTipping(s,sceneState); break;
+            }
+        }
+    }
+
+    requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
